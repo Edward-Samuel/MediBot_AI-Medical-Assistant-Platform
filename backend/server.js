@@ -82,6 +82,8 @@ const limiter = rateLimit({
   max: 100, // limit each IP to 100 requests per windowMs
   standardHeaders: true, // Return rate limit info in the `RateLimit-*` headers
   legacyHeaders: false, // Disable the `X-RateLimit-*` headers
+  // Render calls this endpoint frequently; keep API requests rate-limited.
+  skip: (req) => req.method === "GET" && req.path === "/health",
 });
 app.use(limiter);
 
