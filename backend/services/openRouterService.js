@@ -1,12 +1,38 @@
 const axios = require("axios");
 const responseTemplates = require("./responseTemplates");
 
+const DEFAULT_FALLBACK_MODELS = [
+  "gemini-3.5-flash-lite",
+  "gemini-4-hydrogen",
+];
+const DEFAULT_QUOTA_COOLDOWN_MS = 60_000;
+
+function quotaCooldownMs(response, now) {
+  const retryAfter = response?.headers?.["retry-after"];
+  const seconds = retryAfter == null ? NaN : Number(retryAfter);
+  const headerMs = Number.isFinite(seconds)
+    ? seconds * 1000
+    : Date.parse(retryAfter) - now;
+  const retryInfo = response?.data?.error?.details?.find?.(
+    (detail) => detail["@type"] === "type.googleapis.com/google.rpc.RetryInfo",
+  );
+  const retryDelay = /^(\d+(?:\.\d+)?)s$/.exec(retryInfo?.retryDelay ?? "");
+  return Math.max(
+    DEFAULT_QUOTA_COOLDOWN_MS,
+    Number.isFinite(headerMs) ? headerMs : 0,
+    retryDelay ? Number(retryDelay[1]) * 1000 : 0,
+  );
+}
+
 class GeminiService {
   constructor() {
     this.apiKey = process.env.GEMINI_API_KEY;
     this.baseUrl = "https://generativelanguage.googleapis.com/v1beta/models";
-    this.defaultModel =
-      process.env.GEMINI_MODEL;
+    this.defaultModel = process.env.GEMINI_MODEL;
+    this.fallbackModels = process.env.GEMINI_FALLBACK_MODELS === undefined
+      ? DEFAULT_FALLBACK_MODELS
+      : process.env.GEMINI_FALLBACK_MODELS.split(",").map((model) => model.trim());
+    this.modelCooldowns = new Map();
   }
 
   getApiUrl(model = this.defaultModel) {
@@ -150,32 +176,57 @@ class GeminiService {
   }
 
   async callGemini(messages, options = {}) {
-    const model = options.model || this.defaultModel;
-
     if (!this.apiKey) {
       throw new Error("Gemini API key not configured");
     }
 
+    const models = [...new Set([options.model || this.defaultModel, ...this.fallbackModels]
+      .filter(Boolean))];
+    if (!models.length) {
+      throw new Error("Gemini model not configured");
+    }
+
     const payload = this.buildGeminiPayload(messages, options);
+    for (const model of models) {
+      if ((this.modelCooldowns.get(model) ?? 0) > Date.now()) continue;
+      this.modelCooldowns.delete(model);
 
-    console.log(
-      `Gemini: sending request to ${model}${options.images?.length ? " (with images)" : ""}`,
-    );
+      console.log(
+        `Gemini: sending request to ${model}${options.images?.length ? " (with images)" : ""}`,
+      );
+      try {
+        const { data } = await axios.post(this.getApiUrl(model), payload, {
+          headers: {
+            "Content-Type": "application/json",
+          },
+          timeout: 45000,
+        });
 
-    const { data } = await axios.post(this.getApiUrl(model), payload, {
-      headers: {
-        "Content-Type": "application/json",
-      },
-      timeout: 45000,
-    });
+        return {
+          raw: data,
+          content: this.extractTextFromResponse(data),
+          usage: this.extractUsage(data),
+          finishReason: data?.candidates?.[0]?.finishReason || "STOP",
+          model,
+        };
+      } catch (error) {
+        const response = error.response;
+        if (response?.status !== 429 &&
+            response?.data?.error?.status !== "RESOURCE_EXHAUSTED") {
+          throw error;
+        }
 
-    return {
-      raw: data,
-      content: this.extractTextFromResponse(data),
-      usage: this.extractUsage(data),
-      finishReason: data?.candidates?.[0]?.finishReason || "STOP",
-      model,
-    };
+        const now = Date.now();
+        const retryAt = now + quotaCooldownMs(response, now);
+        this.modelCooldowns.set(model, Math.max(retryAt, this.modelCooldowns.get(model) ?? 0));
+        console.warn(`Gemini: ${model} hit a quota limit; trying the next available model`);
+      }
+    }
+
+    const error = new Error("Gemini AI is temporarily rate limited. Please try again later.");
+    error.status = 429;
+    error.code = "GEMINI_QUOTA_EXHAUSTED";
+    throw error;
   }
 
   async generateResponse(message, conversationHistory = [], options = {}) {
